@@ -94,26 +94,34 @@ test('fill targets follow the request, not whichever control happens to be focus
   assert.equal(targets({ active: plain, fields: [plain] }).fillTargetFor('login'), plain);
 });
 
-function credentials(fields) {
+function credentials(fields, everPassword = new WeakSet()) {
   const form = { fields };
   for (const field of fields) field.form = form;
-  const context = functionsFrom(source, ['fillCredentials', 'writeField'], {
+  const context = functionsFrom(source, ['fillCredentials', 'writeField', 'isPasswordField'], {
     HTMLInputElement: Field,
     FocusEvent: class { constructor(type) { this.type = type; } },
     formScope: () => form,
     deepInputs: (scope) => scope.fields,
     isFillable: (field, { allowReadOnly = false } = {}) => field.isConnected && !field.disabled && (allowReadOnly || !field.readOnly),
-    isPasswordField: (field) => field.type === 'password',
     passwordRole: (field) => field.role || 'unknown',
     isUsernameField: (field) => field.kind === 'username',
     hasStrongIdentitySignal: (field) => !!field.strong,
     isLikelyUsernameInput: (field) => field.kind === 'plain',
     setValue: (field, value) => { field.value = value; },
-    everPassword: new WeakSet(),
+    everPassword,
     fillFocusing: false,
   });
   return (anchor) => context.fillCredentials('user@example.test', 'Synthetic1!', anchor);
 }
+
+test('a password box revealed as plain text still receives the password, never the username', () => {
+  const revealed = new WeakSet();
+  const user = new Field({ name: 'username' }, { kind: 'username' });
+  const pass = new Field({ name: 'pwd', type: 'text' }, { kind: 'plain' });
+  revealed.add(pass);
+  assert.equal(credentials([user, pass], revealed)(pass), true);
+  assert.deepEqual([user.value, pass.value], ['user@example.test', 'Synthetic1!']);
+});
 
 test('saved credentials reach login fields that hide behind anti-autofill markup', () => {
   // A login form that marks its only password new-password to stop browser autofill.
@@ -142,12 +150,11 @@ test('saved credentials reach login fields that hide behind anti-autofill markup
   assert.equal(credentials([user, pass])(user), true);
   assert.deepEqual([user.value, pass.value], ['user@example.test', 'Synthetic1!']);
 
-  // A genuinely readonly username (step two of a sign-in) is left alone.
+  // A field that stays readonly still accepts the value.
   user = new Field({ name: 'username' }, { kind: 'username', readOnly: true });
-  user.value = 'shown@example.test';
-  pass = new Field({ type: 'password' });
+  pass = new Field({ type: 'password' }, { readOnly: true });
   assert.equal(credentials([user, pass])(pass), true);
-  assert.deepEqual([user.value, pass.value], ['shown@example.test', 'Synthetic1!']);
+  assert.deepEqual([user.value, pass.value], ['user@example.test', 'Synthetic1!']);
 });
 
 test('a per-field fieldset is not mistaken for the whole sign-in form', () => {

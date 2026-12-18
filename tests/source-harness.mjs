@@ -6,6 +6,7 @@ import { randomToken } from '../src/passwords/random-token.js';
 import { normalizeNativeTarget } from '../src/passwords/core/native-target.js';
 import * as contracts from '../src/passwords/message-contracts.js';
 import { deepInputs, passwordRole } from '../src/passwords/form-context.js';
+import { sameSite } from '../src/passwords/site-identity.js';
 
 export const read = (path) =>
   readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
@@ -119,6 +120,7 @@ export function runtimeMessageHandler(path, globals, helpers = []) {
     randomToken,
     ...contracts,
     normalizeNativeTarget,
+    sameSite,
     deepInputs,
     passwordRole,
     // Existing fixtures model password/code steps. Identifier-only fixtures supply

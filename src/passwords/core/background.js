@@ -9,6 +9,7 @@ import { createNativeDiagnosticJournal } from './native-diagnostics.js';
 import { normalizeNativeTarget } from './native-target.js';
 import { validPasswordRequest, failureReason, failureMessage, failureResult, normalizeSitePreferences } from '../message-contracts.js';
 import { SITE_PREFERENCES_KEY, sitePreferencesFor, validSiteHost } from '../site-preferences.js';
+import { sameSite } from '../site-identity.js';
 
 const nativeDiagnosticJournal = createNativeDiagnosticJournal(chrome.storage.session);
 const client = new ApplePasswords({ onDiagnosticEvent: nativeDiagnosticJournal.record });
@@ -194,20 +195,58 @@ async function preparePasswordFill(tabId, url, frameId = 0, documentId, requestD
   }
   return { expectedOrigin, expectedHref: target.href, expectedDocumentToken: target.documentToken, targetToken: target.targetToken,
     ...(purpose === 'login' && target.usernameOnly === true ? { usernameOnly: true } : {}),
+    ...(target.hasTarget === false ? { hasTarget: false } : {}),
     ...(documentId ? { documentId } : {}) };
 }
 
-async function fillUsernameOnly(tabId, username, binding, frameId = 0, popupTab) {
+// The toolbar fills the top document. When it has no sign-in field, a frame that has one
+// is filled instead, frames of the same site first (mail.163.com embeds dl.reg.163.com).
+// A same-site frame receives the login listed for this tab. Any other frame receives only
+// what Apple matches for that frame's own URL, never this tab's password.
+async function preparePopupFill(tab, purpose = 'login') {
+  const top = await preparePasswordFill(tab.id, tab.url, 0, undefined, undefined, purpose);
+  if (top.hasTarget !== false) return { binding: top, frameId: 0, readUrl: top.expectedHref };
+  for (const frame of await fillableFrames(tab)) {
+    try {
+      const binding = await preparePasswordFill(tab.id, frame.url, frame.frameId, frame.documentId, undefined, purpose);
+      if (binding.hasTarget !== false) {
+        return { binding, frameId: frame.frameId, readUrl: frame.sameSite ? top.expectedHref : binding.expectedHref };
+      }
+    } catch { /* A frame that navigated away or has no content script is skipped. */ }
+  }
+  return { binding: top, frameId: 0, readUrl: top.expectedHref };
+}
+
+async function fillableFrames(tab) {
+  let results;
+  try {
+    results = await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: () => location.href });
+  } catch { return []; }
+  if (!Array.isArray(results)) return [];
+  const tabHost = registrableHost(tab.url);
+  const frames = results.flatMap(({ frameId, documentId, result }) => {
+    if (!frameId || typeof result !== 'string') return [];
+    try {
+      const url = new URL(result);
+      return /^https?:$/.test(url.protocol)
+        ? [{ frameId, documentId, url: url.href, sameSite: sameSite(url.hostname, tabHost) }] : [];
+    } catch { return []; }
+  });
+  return [...frames.filter((frame) => frame.sameSite), ...frames.filter((frame) => !frame.sameSite)];
+}
+
+async function fillUsernameOnly(tabId, username, binding, frameId = 0, popupTab, readUrl = binding.expectedHref) {
   if (!client.ready) return { ok: false, filled: false, reason: 'locked' };
-  // Revalidate against this frame's saved-login metadata, never caller-supplied sites.
-  const logins = await client.getLoginNamesForURL(tabId, binding.expectedHref);
+  // Revalidate against saved-login metadata for the page that owns it, never caller-supplied sites.
+  const logins = await client.getLoginNamesForURL(tabId, readUrl);
   if (!username || !logins.some((login) => accountKey(login.username) === accountKey(username))) {
     return { ok: false, filled: false, reason: 'saved_login_unavailable' };
   }
   if (!client.ready) return { ok: false, filled: false, reason: 'locked' };
   if (popupTab) await ensurePopupTarget(popupTab);
-  const host = registrableHost(binding.expectedHref);
-  const response = await sendToPasswordContent(tabId, { type: 'fillUsername', username, expectedHost: host }, frameId, binding);
+  const host = registrableHost(readUrl);
+  const response = await sendToPasswordContent(tabId,
+    { type: 'fillUsername', username, expectedHost: registrableHost(binding.expectedHref) }, frameId, binding);
   if (!response?.filled) return { ok: false, filled: false, reason: response?.reason || 'content_unavailable' };
   recordMru(host, username);
   lastFillByTab.set(tabId, { host, username });
@@ -289,9 +328,12 @@ async function activeTab() {
   return tab;
 }
 
+// Another tab or site is a different target; a path or query change on the same site is not.
 async function ensurePopupTarget(tab) {
   const current = await activeTab();
-  if (current?.id !== tab.id || current?.url !== tab.url) throw new Error('The sign-in page changed. Select the field again.');
+  let sameOrigin = false;
+  try { sameOrigin = new URL(current.url).origin === new URL(tab.url).origin; } catch {}
+  if (current?.id !== tab.id || !sameOrigin) throw new Error('The sign-in page changed. Select the field again.');
 }
 
 function registrableHost(u) {
@@ -664,35 +706,36 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         case "fillOtpOnPage": {
           const tab = await activeTab();
           if (!tab?.url || tab.id == null) return sendResponse({ ok: false, error: "no active tab" });
-          const host = registrableHost(tab.url);
           if (!await isPasswordFillAllowed(tab.url)) {
             return sendResponse({ ok: false, error: "refusing to fill on a non-HTTPS page" });
           }
           const detailsOnly = msg.mode === 'details';
-          const binding = detailsOnly ? { expectedHref: tab.url } : await preparePasswordFill(tab.id, tab.url, 0, undefined, undefined, 'otp');
+          const { binding, frameId, readUrl } = detailsOnly
+            ? { binding: { expectedHref: tab.url }, frameId: 0, readUrl: tab.url }
+            : await preparePopupFill(tab, 'otp');
+          const codeHost = registrableHost(readUrl);
           await ensureConnected();
           if (!client.ready) return sendResponse({ ok: false, locked: true, error: "Apple Passwords is locked" });
-          const items = await client.getOneTimeCodeForURL(tab.id, binding.expectedHref);
-          const chosen = selectAccountCode(items, msg.username, host);
+          const items = await client.getOneTimeCodeForURL(tab.id, readUrl);
+          const chosen = selectAccountCode(items, msg.username, codeHost);
           if (!chosen?.code) return sendResponse({ ok: false, filled: false, error: "No verification code is available for this website." });
           const fetchedAt = Date.now();
           const detail = {
             username: chosen.username || msg.username || "",
-            domain: chosen.domain || host || "",
+            domain: chosen.domain || codeHost || "",
             code: String(chosen.code),
             fetchedAt,
             expiresAt: (Math.floor(fetchedAt / 30_000) + 1) * 30_000,
           };
           await ensurePopupTarget(tab);
           if (detailsOnly) return sendResponse({ ok: true, filled: false, detail });
-          // Toolbar fill targets the top frame. Cross-origin embedded sign-in frames use the
-          // inline chooser, which already knows the exact sender.frameId.
+          // preparePopupFill chose the top frame or the frame that has the code field.
           let resp;
           try {
             resp = await sendToPasswordContent(
               tab.id,
-              { type: "fillOtp", code: String(chosen.code), expectedHost: host },
-              0,
+              { type: "fillOtp", code: String(chosen.code), expectedHost: registrableHost(binding.expectedHref) },
+              frameId,
               binding,
             );
           } catch (e) {
@@ -799,19 +842,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             return sendResponse({ ok: false, error: "refusing to fill on a non-HTTPS page" });
           }
           const detailsOnly = msg.mode === 'details';
-          const binding = detailsOnly ? { expectedHref: tab.url } : await preparePasswordFill(tab.id, tab.url);
+          const { binding, frameId, readUrl } = detailsOnly
+            ? { binding: { expectedHref: tab.url }, frameId: 0, readUrl: tab.url }
+            : await preparePopupFill(tab);
+          const fillHost = registrableHost(binding.expectedHref);
+          const readHost = registrableHost(readUrl);
           await ensureConnected();
           if (!client.ready) {
             return sendResponse({ ok: false, locked: true, error: "Apple Passwords is locked" });
           }
           if (!detailsOnly && binding.usernameOnly) {
             await ensurePopupTarget(tab);
-            return sendResponse(await fillUsernameOnly(tab.id, msg.loginName.username, binding, 0, tab));
+            return sendResponse(await fillUsernameOnly(tab.id, msg.loginName.username, binding, frameId, tab, readUrl));
           }
-          let cred = pwCacheGet(host, msg.loginName?.username);
+          let cred = pwCacheGet(readHost, msg.loginName?.username);
           if (!cred) {
-            cred = await client.getPasswordForLoginName(tab.id, binding.expectedHref, msg.loginName);
-            if (cred) pwCacheSet(host, cred);
+            cred = await client.getPasswordForLoginName(tab.id, readUrl, msg.loginName);
+            if (cred) pwCacheSet(readHost, cred);
           }
           const detail = cred
             ? {
@@ -829,8 +876,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               type: "fill",
               username: cred.username,
               password: cred.password,
-              expectedHost: host,
-            }, 0, binding);
+              expectedHost: fillHost,
+            }, frameId, binding);
             filled = !!resp?.filled;
             if (!filled) {
               return sendResponse({
@@ -898,20 +945,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             return sendResponse({ ok: true, refilled: false });
           }
           try {
-            const binding = await preparePasswordFill(tab.id, tab.url);
+            const { binding, frameId, readUrl } = await preparePopupFill(tab);
             if (binding.usernameOnly) {
-              const response = await fillUsernameOnly(tab.id, entry.username, binding, 0, tab);
+              const response = await fillUsernameOnly(tab.id, entry.username, binding, frameId, tab, readUrl);
               return sendResponse({ ...response, refilled: response.filled });
             }
-            const cred = await client.getPasswordForLoginName(tab.id, binding.expectedHref, { username: entry.username });
+            const fillHost = registrableHost(binding.expectedHref);
+            const cred = await client.getPasswordForLoginName(tab.id, readUrl, { username: entry.username });
             if (!cred) return sendResponse({ ok: true, refilled: false });
-            pwCacheSet(host, cred);
+            pwCacheSet(registrableHost(readUrl), cred);
             const resp = await sendToPasswordContent(tab.id, {
               type: "fill",
               username: cred.username,
               password: cred.password,
-              expectedHost: host,
-            }, 0, binding);
+              expectedHost: fillHost,
+            }, frameId, binding);
             sendResponse({ ok: true, refilled: !!resp?.filled, username: cred.username, reason: resp?.reason });
           } catch (e) {
             sendResponse({ ok: true, refilled: false, error: String(e?.message ?? e) });

@@ -16,7 +16,7 @@ function detection() {
   return functionsFrom('src/passwords/content.js', [
     'OTP_AUTOCOMPLETE', 'OTP_HINT', 'OTP_HINT_CJK', 'identifierWords', 'attrBlob', 'isOtpField',
     'isPasswordField', 'isLoginField',
-  ], { HTMLInputElement: Field, isVisible: () => true });
+  ], { HTMLInputElement: Field, isVisible: () => true, everPassword: new WeakSet() });
 }
 
 test('current-password and new-password override ambiguous token/code hints', () => {

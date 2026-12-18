@@ -308,7 +308,7 @@ test('native save without an acknowledgment does not time out or lock the sessio
   client.disconnect();
 });
 
-test('secret delivery rejects a replaced document, navigation, removed input and closed chooser', () => {
+test('secret delivery rejects another document, origin or used lease but not same-site navigation or edits', () => {
   const anchor = new Input('username');
   anchor.type = 'text';
   let fills = 0;
@@ -322,6 +322,7 @@ test('secret delivery rejects a replaced document, navigation, removed input and
       origin: 'https://example.test',
       hostname: 'example.test',
     },
+    document: { querySelectorAll: () => [] },
     deepActiveElement: () => anchor,
     uiAnchor: null,
     fillAnchor: null,
@@ -355,10 +356,10 @@ test('secret delivery rejects a replaced document, navigation, removed input and
     });
   let lease = prepare();
   context.location.href = 'https://example.test/other';
-  assert.equal(send(lease).filled, false);
+  assert.equal(send(lease).filled, true, 'a same-site URL change is not a different target');
   lease = prepare();
   anchor.isConnected = false;
-  assert.equal(send(lease).filled, false);
+  assert.equal(send(lease).filled, false, 'nothing is left to fill');
   anchor.isConnected = true;
   lease = prepare();
   context.documentToken = 'document-B';
@@ -368,7 +369,7 @@ test('secret delivery rejects a replaced document, navigation, removed input and
   assert.equal(send(lease).filled, false);
   lease = prepare();
   anchor.value = 'user-edited';
-  assert.equal(send(lease).filled, false);
+  assert.equal(send(lease).filled, true, 'an edited field is still the sign-in field');
   lease = prepare();
   context.location.origin = 'http://example.test';
   assert.equal(send(lease).filled, false);
@@ -376,7 +377,7 @@ test('secret delivery rejects a replaced document, navigation, removed input and
   lease = prepare();
   assert.equal(send(lease).filled, true);
   assert.equal(send(lease).filled, false);
-  assert.equal(fills, 1);
+  assert.equal(fills, 3);
 });
 
 test('closing a signup chooser during address creation leaves the form untouched and exposes recovery', async () => {

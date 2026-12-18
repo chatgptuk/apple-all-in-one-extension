@@ -5,6 +5,7 @@ import { accountKey } from '../src/passwords/core/account-identity.js';
 import { formScope, deepInputs } from '../src/passwords/form-context.js';
 import { failureReason, failureMessage, validContentFillRequest } from '../src/passwords/message-contracts.js';
 import { SITE_PREFERENCES_KEY, sitePreferencesFor } from '../src/passwords/site-preferences.js';
+import { sameSite } from '../src/passwords/site-identity.js';
 
 const url = 'https://auth.uber.com/v2/';
 const username = 'synthetic@example.test';
@@ -72,10 +73,10 @@ function harness({ kind = 'inlineFill', metadata = [{ username }], secretAvailab
       return secretAvailable ? { username, password: 'Synthetic1!' } : undefined;
     },
   };
-  const shared = { chrome, client, accountKey, SITE_PREFERENCES_KEY, sitePreferencesFor,
+  const shared = { chrome, client, accountKey, SITE_PREFERENCES_KEY, sitePreferencesFor, sameSite,
     recordMru: () => {}, lastFillByTab: new Map([[7, { host: 'auth.uber.com', username }]]) };
   const helpers = functionsFrom('src/passwords/core/background.js', [
-    'sendToPasswordContent', 'preparePasswordFill', 'fillUsernameOnly', 'isMissingReceiverError',
+    'sendToPasswordContent', 'preparePasswordFill', 'preparePopupFill', 'fillableFrames', 'fillUsernameOnly', 'isMissingReceiverError',
     'isFromOwnUi', 'isFromHmeManager', 'activeTab', 'ensurePopupTarget', 'registrableHost', 'isPasswordFillAllowed',
   ], shared);
   const background = runtimeMessageHandler('src/passwords/core/background.js', {
@@ -142,20 +143,33 @@ test('metadata must still match the selected exact account', async () => {
   }
 });
 
-test('username-only delivery retains document, field, form, lock guards', async () => {
+test('username-only delivery follows same-site URL changes, edits and a new password step', async () => {
   for (const change of [
-    (h) => { h.content.documentToken = 'document-B'; },
     (h) => { h.content.location = new URL('https://auth.uber.com/changed'); },
     (h) => { h.field.value = 'typed@example.test'; },
-    (h) => { h.field.isConnected = false; },
     (h) => { h.fields.push(new Field('password')); },
+  ]) {
+    const h = harness();
+    h.state.duringLookup = () => change(h);
+    const result = await h.request();
+    assert.equal(result.filled, true, result.reason);
+    assert.equal(h.field.value, username);
+    assert.equal(h.state.secretReads, 0);
+  }
+});
+
+test('username-only delivery retains document, field and lock guards', async () => {
+  for (const change of [
+    (h) => { h.content.documentToken = 'document-B'; },
+    (h) => { h.field.isConnected = false; },
     (h) => { h.client.ready = false; },
   ]) {
     const h = harness();
     h.state.duringLookup = () => change(h);
     const result = await h.request();
     assert.equal(result.filled, false);
-    assert.ok(['target_changed', 'locked'].includes(result.reason), result.reason);
+    // A removed field with nothing left to fill reports no_login_field.
+    assert.ok(['target_changed', 'locked', 'no_login_field'].includes(result.reason), result.reason);
     assert.equal(h.state.writes, 0);
     assert.equal(h.state.secretReads, 0);
   }

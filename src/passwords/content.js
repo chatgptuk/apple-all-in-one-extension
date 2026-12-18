@@ -44,24 +44,6 @@ const SIGNUP_LABEL = /\b(sign[\s-]?up|register|create[\s-]?(?:an?\s+)?account|jo
 const APPLE_SIGN_IN_LABEL = /\b(?:sign[\s-]?(?:in|up)|log[\s-]?in|continue)\s+with\s+apple\b|使用\s*Apple\s*(?:登录|登入|繼續|继续)|通过\s*Apple\s*(?:登录|登入)|用\s*Apple\s*(?:登录|登入)/i;
 const APPLE_SIGN_IN_ATTR = /sign.?in.?with.?apple|apple.?sign.?in|apple.?login|appleid.?auth/i;
 const SIGNUP_ROUTE = /(?:^|[\s/._-])(?:sign[\s_-]?up|register|registration|create[\s_-]?(?:an?[\s_-]+)?account|join)(?=$|[\s/._-])/i;
-const IFRAME_LOGIN_ALLOWLIST = [
-  'accounts.google.com', 'adyen.com', 'affirm.com', 'afterpay.com', 'amazon.com', 'amazoncognito.com',
-  'appleid.apple.com', 'atlassian.com', 'auth0.com', 'authkit.app', 'awsapps.com', 'b2clogin.com',
-  'beyondidentity.com', 'cash.app', 'ciamlogin.com', 'clearpay.co.uk', 'clerk.accounts.dev', 'clerk.com',
-  'corbado.io', 'cyberark.cloud', 'delinea.app', 'descope.com', 'descope.io', 'discord.com',
-  'dropbox.com', 'duosecurity.com', 'dynamicauth.com', 'facebook.com', 'finicity.com', 'force.com',
-  'forgeblocks.com', 'forgerock.com', 'forgerock.io', 'frontegg.com', 'fusionauth.io', 'github.com',
-  'gitlab.com', 'hanko.io', 'idaptive.app', 'jumpcloud.com', 'kakao.com', 'kinde.com', 'klarna.com',
-  'line.me', 'link.com', 'linkedin.com', 'live.com', 'loginradius.com', 'magic.link',
-  'microsoftonline.com', 'mojoauth.com', 'moneydesktop.com', 'naver.com', 'okta-emea.com', 'okta.com',
-  'oktapreview.com', 'onelogin.com', 'openlogin.com', 'ory.sh', 'oryapis.com', 'paypal.com',
-  'phasetwo.io', 'ping-eng.com', 'pingidentity.com', 'pingone.com', 'plaid.com', 'privy.io',
-  'propelauth.com', 'propelauthtest.com', 'razorpay.com', 'reddit.com', 'sailpoint.com', 'salesforce.com',
-  'secureauth.com', 'securid.com', 'shop.app', 'shopify.com', 'slack.com', 'spotify.com', 'stripe.com',
-  'stytch.com', 'supertokens.com', 'tink.com', 'transmitsecurity.io', 'truelayer.com', 'twitch.tv',
-  'twitter.com', 'userfront.com', 'venmo.com', 'verify.ibm.com', 'vk.com', 'web3auth.io', 'workos.com',
-  'x.com', 'xecurify.com', 'yahoo.com', 'yandex.com', 'yandex.ru', 'zitadel.cloud',
-];
 
 const UI_URL = chrome.runtime.getURL('src/inline.html');
 const EXT_ORIGIN = (UI_URL.match(/^chrome-extension:\/\/[^/]+/) || [chrome.runtime.getURL('').replace(/\/$/, '')])[0];
@@ -73,6 +55,13 @@ const UI_GAP = 6;
 const USER_GESTURE_WINDOW_MS = 1200;
 
 const everPassword = new WeakSet();
+try {
+  new MutationObserver((records) => {
+    for (const record of records) {
+      if (record.target instanceof HTMLInputElement && String(record.oldValue).toLowerCase() === 'password') everPassword.add(record.target);
+    }
+  }).observe(document.documentElement, { subtree: true, attributeFilter: ['type'], attributeOldValue: true });
+} catch {}
 const signupFields = new WeakSet();
 let fillAnchor = null;
 let lastAutofill = null;
@@ -304,8 +293,9 @@ function isHideEmailField(el) {
   return type === 'email' || ac === 'email' || ac === 'username' || /(^|\b)(email|e-mail|username|user|login)(\b|$)/i.test(hints);
 }
 
+// A "show password" toggle switches the box to type=text; it is still the password box.
 function isPasswordField(el) {
-  return el instanceof HTMLInputElement && el.type === 'password';
+  return el instanceof HTMLInputElement && (el.type === 'password' || everPassword.has(el));
 }
 
 function isPasswordish(el) {
@@ -529,21 +519,6 @@ function passwordMatchesField(password, field) {
   return !probe.validity.patternMismatch;
 }
 
-function isAllowlistedLoginHost(host) {
-  host = host.toLowerCase();
-  return IFRAME_LOGIN_ALLOWLIST.some((d) => host === d || host.endsWith('.' + d));
-}
-
-function frameIsSafe() {
-  if (window === window.top) return true;
-  if (isAllowlistedLoginHost(location.hostname)) return true;
-  try {
-    return location.origin === window.top.location.origin;
-  } catch {
-    return false;
-  }
-}
-
 function setValue(el, value) {
   const proto = el instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
   const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
@@ -568,7 +543,7 @@ function liveField(field) {
 
 // Some pages keep inputs readonly until focused to defeat browser autofill. Focus the field as a
 // user would (synthetic events too: a page without system focus gets no focus event). A field
-// that stays readonly is genuinely not editable and is left alone.
+// that stays readonly still accepts a programmatic value, so it is filled as well.
 function writeField(field, value) {
   if (field.readOnly) {
     fillFocusing = true;
@@ -579,7 +554,6 @@ function writeField(field, value) {
         field.dispatchEvent(new FocusEvent('focusin', { bubbles: true, composed: true }));
       }
     } catch {} finally { fillFocusing = false; }
-    if (field.readOnly) return false;
   }
   setValue(field, value);
   return true;
@@ -594,7 +568,7 @@ function fillCredentials(username, password, anchor) {
   let passwords = passwordFields.filter((field) => !['new', 'confirm'].includes(passwordRole(field)));
   // Login forms often mark their only password field new-password just to stop browser autofill.
   if (!passwords.length && passwordFields.length === 1) passwords = passwordFields;
-  const usernames = inputs.filter(isUsernameField);
+  const usernames = inputs.filter((field) => isUsernameField(field) && !isPasswordField(field));
   let firstPw = passwords[0];
   if (passwords.length > 1) {
     const at = position(anchor);
@@ -602,15 +576,15 @@ function fillCredentials(username, password, anchor) {
   }
   let userTarget = null;
   if (username) {
-    if (isUsernameField(anchor)) userTarget = anchor;
+    if (isUsernameField(anchor) && !isPasswordField(anchor)) userTarget = anchor;
     else {
       const preceding = firstPw ? usernames.filter((field) => position(field) < position(firstPw)) : [];
       userTarget = preceding.filter(hasStrongIdentitySignal).at(-1) || preceding.at(-1) || usernames[0] || null;
     }
     if (!userTarget) {
       userTarget = firstPw
-        ? inputs.slice(0, position(firstPw)).filter(isLikelyUsernameInput).at(-1) || null
-        : isLikelyUsernameInput(anchor) ? anchor : null;
+        ? inputs.slice(0, position(firstPw)).filter((field) => isLikelyUsernameInput(field) && !isPasswordField(field)).at(-1) || null
+        : isLikelyUsernameInput(anchor) && !isPasswordField(anchor) ? anchor : null;
     }
   }
   let filled = false;
@@ -716,7 +690,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     sendResponse({ ok: false, filled: false, reason: 'invalid_request' });
     return true;
   }
-  if ((msg.expectedOrigin && location.origin !== msg.expectedOrigin) || (msg.expectedHref && location.href !== msg.expectedHref) || (msg.expectedHost && location.hostname.toLowerCase() !== msg.expectedHost)) {
+  // The site is binding; a path, query or hash change within it is not.
+  if ((msg.expectedOrigin && location.origin !== msg.expectedOrigin) || (msg.expectedHost && location.hostname.toLowerCase() !== msg.expectedHost)) {
     sendResponse({ ok: false, filled: false, reason: 'target_changed', error: 'origin mismatch' });
     return true;
   }
@@ -728,38 +703,37 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const purpose = msg.purpose === 'otp' ? 'otp' : 'login';
     const anchor = fillTargetFor(purpose);
     const usernameOnly = purpose === 'login' && isUsernameOnlyTarget(anchor);
-    pendingFill = { token: randomToken(), purpose, usernameOnly, anchor, value: anchor?.value, href: location.href, at: Date.now() };
+    pendingFill = { token: randomToken(), purpose, usernameOnly, anchor, href: location.href, at: Date.now() };
     scheduleSecretCleanup();
-    sendResponse({ ok: true, documentToken, targetToken: pendingFill.token, href: pendingFill.href, usernameOnly });
+    sendResponse({ ok: true, documentToken, targetToken: pendingFill.token, href: pendingFill.href, usernameOnly, hasTarget: !!anchor });
     return true;
   }
   const target = pendingFill;
+  // Only this document and this one-use lease are binding. The page may change its URL,
+  // re-render the field or change its value while Touch ID is shown.
   if (msg.expectedDocumentToken !== documentToken || !target || msg.targetToken !== target.token ||
       (msg.type === 'fillOtp') !== (target.purpose === 'otp') ||
-      (msg.type === 'fillUsername') !== !!target.usernameOnly ||
-      target.href !== location.href || Date.now() - target.at > 90_000 ||
-      (target.anchor && (!isFillable(target.anchor, { allowReadOnly: true }) || target.anchor.value !== target.value))) {
+      (msg.type === 'fillUsername') !== !!target.usernameOnly || Date.now() - target.at > 90_000) {
     sendResponse({ ok: false, filled: false, reason: 'target_changed', error: 'The original sign-in field is no longer available.' });
     return true;
   }
   pendingFill = null;
   scheduleSecretCleanup();
+  const anchor = target.anchor && isFillable(target.anchor, { allowReadOnly: true })
+    ? target.anchor
+    : fillTargetFor(target.purpose);
   if (msg.type === 'fillUsername') {
-    if (!isUsernameOnlyTarget(target.anchor)) {
-      sendResponse({ ok: false, filled: false, reason: 'target_changed' });
-      return true;
-    }
-    const filled = writeField(target.anchor, msg.username);
+    const filled = !!anchor && !isPasswordField(anchor) && writeField(anchor, msg.username);
     sendResponse({ ok: true, filled, reason: filled ? undefined : 'no_login_field' });
     return true;
   }
   if (msg.type === 'fillOtp') {
     // prepareFill already chose a code field (or the user's focused box) for this request.
-    const filled = !!target.anchor && fillOneTimeCode(msg.code, target.anchor);
+    const filled = !!anchor && fillOneTimeCode(msg.code, anchor);
     sendResponse({ ok: true, filled, reason: filled ? undefined : 'no_otp_field' });
     return true;
   }
-  const filled = !!target.anchor && fillCredentials(msg.username, msg.password, target.anchor);
+  const filled = !!anchor && fillCredentials(msg.username, msg.password, anchor);
   if (filled) lastAutofill = { host: location.hostname, username: msg.username, password: msg.password, at: Date.now() };
   scheduleSecretCleanup();
   sendResponse({ ok: true, filled, reason: filled ? undefined : 'no_login_field' });
@@ -1209,7 +1183,8 @@ window.addEventListener('message', (event) => {
 async function openForField(field) {
   await sitePreferencesReady;
   if (sitePreferences.suggestions === 'manual' || extensionContextInvalidated || pageInactive) return;
-  if (!(field instanceof HTMLInputElement) || !frameIsSafe()) return;
+  // Any frame may offer suggestions: logins are looked up for that frame's own URL.
+  if (!(field instanceof HTMLInputElement)) return;
   const otp = isOtpField(field);
   const signupField = sitePreferences.privateSignup && isHideEmailField(field) && isSignupContext(field);
   if (!otp && !isLoginField(field) && !signupField) return;
@@ -1296,7 +1271,7 @@ document.addEventListener('focusin', (e) => {
 
 function openInitiallyFocusedOtp() {
   const field = deepActiveElement();
-  if (!(field instanceof HTMLInputElement) || !isOtpField(field) || !isVisible(field) || !frameIsSafe()) return;
+  if (!(field instanceof HTMLInputElement) || !isOtpField(field) || !isVisible(field)) return;
   openForField(field);
 }
 
@@ -1376,7 +1351,6 @@ function anchorPwField(root) {
 }
 
 async function maybeOfferSave(scope) {
-  if (!frameIsSafe()) return;
   const cred = collectSubmittedCredentials(scope);
   if (!cred?.password) return;
   const genPw = lastGenerated && Date.now() - lastGenerated.at < 600000 ? lastGenerated.password : null;

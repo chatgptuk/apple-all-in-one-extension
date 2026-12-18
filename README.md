@@ -42,6 +42,7 @@ A slow account/code-list query no longer immediately discards the unlocked sessi
 - Validates website targets before native queries: HTTP and HTTPS remain supported, while internal pages, local files and empty domains never reach the helper. Unexpected helper exits are reported separately from an ordinary locked session.
 - Uses the Open Passwords SRP/AES-GCM protocol for encrypted credential queries.
 - Finds, fills, saves, and updates passwords.
+- Fills sign-in forms inside frames, including other subdomains of the same site (for example `dl.reg.163.com` inside `mail.163.com`). When the page itself has no sign-in field, the toolbar fills a frame instead, same-site frames first; the inline chooser works in any frame. A frame from another site only receives what Apple Passwords saved for that frame's own site. Readonly anti-autofill fields, revealed ("show password") password boxes, and same-site URL changes or re-rendered fields during Touch ID no longer block filling.
 - Generates passwords for supported page length, pattern, character-class, and symbol rules, then validates them before filling. Optional length/symbol controls stay within the site's constraints. Generated passwords never use `-` or overwrite current-password fields.
 - Prioritizes credentials whose saved site exactly matches the current hostname, then shows related-domain matches.
 - Supports passkey bridging and optional suppression of silent conditional-passkey suggestions.

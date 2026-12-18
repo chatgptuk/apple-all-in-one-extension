@@ -3,6 +3,7 @@ import test from 'node:test';
 import { contentMessageHandler, functionsFrom, runtimeMessageHandler } from './source-harness.mjs';
 import { selectAccountCode } from '../src/passwords/core/account-identity.js';
 import { SITE_PREFERENCES_KEY, sitePreferencesFor, validSiteHost } from '../src/passwords/site-preferences.js';
+import { sameSite } from '../src/passwords/site-identity.js';
 
 const originalUrl = 'https://console.socks5.io/login?landing_page=%2F';
 const currentUrl = 'https://console.socks5.io/zh/login?landing_page=/';
@@ -63,10 +64,10 @@ function harness({ href = currentUrl, url = originalUrl, cached = false, noInput
     scripting: { executeScript: async () => { page.injections++; page.available = true; } },
   };
   const helpers = functionsFrom('src/passwords/core/background.js', [
-    'sendToPasswordContent', 'preparePasswordFill', 'isMissingReceiverError',
+    'sendToPasswordContent', 'preparePasswordFill', 'preparePopupFill', 'fillableFrames', 'isMissingReceiverError',
     'isFromOwnUi', 'isFromHmeManager', 'activeTab', 'ensurePopupTarget', 'registrableHost', 'isLocalDevHost',
     'isPasswordFillAllowed',
-  ], { chrome, SITE_PREFERENCES_KEY, sitePreferencesFor });
+  ], { chrome, SITE_PREFERENCES_KEY, sitePreferencesFor, sameSite });
   const client = {
     ready: true,
     getPasswordForLoginName: async (tabId, url, login) => {
@@ -211,15 +212,14 @@ test('background rejects malformed, legacy and wrong-origin preparation response
   }
 });
 
-test('real changes during authentication still block password and OTP delivery', async () => {
+test('another site, document or lease during authentication still blocks password and OTP delivery', async () => {
   const changes = [
-    (h) => { h.content.location.href = 'https://console.socks5.io/other'; },
     (h) => { h.content.location.href = 'https://untrusted.invalid/login'; },
     (h) => { h.content.documentToken = 'content-document-B'; },
     (h) => { h.page.documentId = 'chrome-document-B'; },
+    // Removed or disabled with no other field left to fill.
     (h) => { h.anchor.isConnected = false; },
     (h) => { h.anchor.disabled = true; },
-    (h) => { h.anchor.value = 'user-edited'; },
     (h) => { h.content.pendingFill = null; },
     (h) => { h.content.pendingFill.at -= 91_000; },
   ];
@@ -230,6 +230,28 @@ test('real changes during authentication still block password and OTP delivery',
       assert.notEqual((await h.request(type)).filled, true);
       assert.equal(h.fills.length, 0);
       assert.equal(h.page.injections, 0);
+    }
+  }
+});
+
+test('a same-site URL change, an edited value or a re-rendered field during authentication still fills', async () => {
+  const changes = [
+    (h) => { h.content.location.href = 'https://console.socks5.io/other?step=2#password'; },
+    (h) => { h.anchor.value = 'user-edited'; },
+    (h) => {
+      h.anchor.isConnected = false;
+      h.replacement = new Input();
+      h.content.deepActiveElement = () => h.replacement;
+    },
+  ];
+  for (const type of ['inlineFill', 'inlineFillOtp', 'fillOnPage', 'fillOtpOnPage']) {
+    for (const change of changes) {
+      const h = harness();
+      h.page.duringAuthentication = () => change(h);
+      const result = await h.request(type, {}, type.startsWith('inline') ? h.sender : { id: 'extension' });
+      assert.equal(result.filled, true, `${type}: ${result.error || result.reason}`);
+      assert.equal(h.fills.length, 1);
+      assert.equal(h.fills[0].target, h.replacement || h.anchor);
     }
   }
 });
